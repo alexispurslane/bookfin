@@ -2,11 +2,15 @@ import '../catalog/jellyfin.dart';
 import '../catalog/model.dart';
 import '../downloads/downloads.dart';
 
+/// Reports listening to Jellyfin's playback session API, so that Jellyfin
+/// shows the book as playing and keeps its own resume place.
+///
+/// A session starts at the first playing sample of a file. It reports
+/// progress at once for a pause or a new speed, and otherwise only at a
+/// check-in, which Playback's listening clock decides
+/// ([Playback.checkInIntervalMs]). It stops at a file change, completion
+/// or [stop].
 class LiveReports {
-  /// Audio progress, in source milliseconds, between periodic reports.
-  /// Playback uses the same cadence for durable personal-record uploads.
-  static const progressIntervalMs = 10000;
-
   LiveReports(
     this.policy, {
     JellyfinClient Function(JellyfinSession)? clientFactory,
@@ -44,6 +48,8 @@ class LiveReports {
     _clients.clear();
   }
 
+  /// Reports the decoder place [milliseconds] into [file]. [checkIn] asks
+  /// for a progress report while nothing else changed.
   void observe(
     JellyfinSession session,
     SourceFile file,
@@ -51,6 +57,7 @@ class LiveReports {
     required bool playing,
     required double speed,
     bool completed = false,
+    bool checkIn = false,
   }) {
     if (_closed) return;
     if (_account?.credentialIdentity != session.credentialIdentity) {
@@ -84,9 +91,7 @@ class LiveReports {
     }
     final live = _live!;
     final shouldReport =
-        (milliseconds - live.lastReportedMs).abs() >= progressIntervalMs ||
-        live.playing != playing ||
-        live.speed != speed;
+        checkIn || live.playing != playing || live.speed != speed;
     live.milliseconds = milliseconds;
     live.playing = playing;
     live.speed = speed;
@@ -114,7 +119,6 @@ class LiveReports {
       'CanSeek': true,
       'PlayMethod': 'DirectPlay',
     };
-    live.lastReportedMs = live.milliseconds;
     _pending = _pending.then((_) async {
       if (_closed || generation != _generation || !_allowed || live.failed) {
         return;
@@ -173,12 +177,11 @@ class _LiveSession {
     this.milliseconds,
     this.playing,
     this.speed,
-  ) : lastReportedMs = milliseconds;
+  );
   final JellyfinSession account;
   final SourceFile file;
   final String id;
   int milliseconds;
-  int lastReportedMs;
   bool playing;
   double speed;
   bool retired = false;

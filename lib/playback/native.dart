@@ -68,6 +68,9 @@ Future<Playback?> createPlayback(
 }
 
 class LocalAudioEngine implements AudioEngine {
+  /// How often a playing decoder reports its place. Player events, such as
+  /// a pause, a seek or a file change, report at once.
+  static const _samplePeriod = Duration(seconds: 1);
   final AudioPlayer _player;
   final Directory? _links;
   final _events = StreamController<AudioSample>.broadcast(sync: true);
@@ -82,7 +85,17 @@ class LocalAudioEngine implements AudioEngine {
     : _player = player ?? AudioPlayer() {
     _subscriptions.add(_player.playerStateStream.listen((_) => _publish()));
     _subscriptions.add(_player.currentIndexStream.listen((_) => _publish()));
-    _subscriptions.add(_player.positionStream.listen((_) => _publish()));
+    // just_audio's positionStream ticks every 200 ms, and each tick wakes
+    // the app while it plays in the background. Saves, reports and the
+    // shown time need the place only to the second (boo-zhxd).
+    _subscriptions.add(
+      _player
+          .createPositionStream(
+            minPeriod: _samplePeriod,
+            maxPeriod: _samplePeriod,
+          )
+          .listen((_) => _publish()),
+    );
     _subscriptions.add(_player.errorStream.listen(_events.addError));
   }
   AudioSample? _confirmPosition({bool settledSeek = false}) {

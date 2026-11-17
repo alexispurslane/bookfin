@@ -399,7 +399,7 @@ void main() {
         ..saveStarted = Completer<void>()
         ..saveRelease = Completer<void>();
       store.failures.add(StateError('The position save failed.'));
-      engine.emit(0, 15000, playing: true);
+      engine.emit(0, 35000, playing: true);
       await store.saveStarted!.future;
       final pause = playback.pause();
       await pumpEventQueue();
@@ -408,13 +408,13 @@ void main() {
       final records = await saved();
       expect(
         (records['resumes']['recording'] as List).single['milliseconds'],
-        15000,
+        35000,
       );
       expect(
         (records['history'] as List)
             .where((event) => event['kind'] == 'pause')
             .single['after']['milliseconds'],
-        15000,
+        35000,
       );
       expect(playback.unsavedChanges, isFalse);
     });

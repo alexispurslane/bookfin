@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:just_audio/just_audio.dart';
 import 'package:audio_service/audio_service.dart';
 import 'package:bookfin/playback/native.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:bookfin/playback/playback.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -17,6 +18,21 @@ import 'playback_test.dart'
         second;
 
 void main() {
+  test('a playing decoder reports its place once a second', () {
+    fakeAsync((async) {
+      final decoder = PlayingDecoder();
+      final audio = LocalAudioEngine(player: decoder);
+      final samples = <AudioSample>[];
+      final subscription = audio.samples.listen(samples.add);
+      async.elapse(const Duration(seconds: 10));
+      // Each sample wakes the app; a place to the second is all it needs.
+      expect(samples.length, inInclusiveRange(9, 11));
+      unawaited(subscription.cancel());
+      unawaited(audio.close());
+      async.flushMicrotasks();
+    });
+  });
+
   test('Pause during reactivation retains confirmed source and resumes its position', () async {
     final decoder = TransitionDecoder();
     final audio = LocalAudioEngine(player: decoder);
@@ -212,6 +228,64 @@ void main() {
   );
 }
 
+/// Plays a ten-hour recording and reports its place as the pinned
+/// just_audio does: each position stream runs a timer at the recording's
+/// duration over [steps], clipped to the given periods.
+class PlayingDecoder implements AudioPlayer {
+  var _elapsed = Duration.zero;
+  final _timers = <Timer>[];
+  @override
+  Duration? get duration => const Duration(hours: 10);
+  @override
+  Stream<Duration> createPositionStream({
+    int steps = 800,
+    Duration minPeriod = const Duration(milliseconds: 200),
+    Duration maxPeriod = const Duration(milliseconds: 200),
+  }) {
+    var period = duration! ~/ steps;
+    if (period < minPeriod) period = minPeriod;
+    if (period > maxPeriod) period = maxPeriod;
+    final positions = StreamController<Duration>.broadcast();
+    _timers.add(
+      Timer.periodic(period, (_) {
+        positions.add(_elapsed += period);
+      }),
+    );
+    return positions.stream;
+  }
+
+  @override
+  Stream<Duration> get positionStream => createPositionStream(
+    minPeriod: const Duration(milliseconds: 16),
+    maxPeriod: const Duration(milliseconds: 200),
+  );
+  @override
+  PlaybackEvent get playbackEvent => PlaybackEvent(
+    currentIndex: 0,
+    processingState: ProcessingState.ready,
+    updatePosition: _elapsed,
+  );
+  @override
+  Duration get position => _elapsed;
+  @override
+  bool get playing => true;
+  @override
+  Stream<PlayerState> get playerStateStream => const Stream.empty();
+  @override
+  Stream<int?> get currentIndexStream => const Stream.empty();
+  @override
+  Stream<PlayerException> get errorStream => const Stream.empty();
+  @override
+  Future<void> dispose() async {
+    for (final timer in _timers) {
+      timer.cancel();
+    }
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 class TransitionDecoder implements AudioPlayer {
   int? playedIndex;
   int? playedPosition;
@@ -271,6 +345,12 @@ class TransitionDecoder implements AudioPlayer {
   @override
   Stream<Duration> get positionStream => const Stream.empty();
   @override
+  Stream<Duration> createPositionStream({
+    int steps = 800,
+    Duration minPeriod = const Duration(milliseconds: 200),
+    Duration maxPeriod = const Duration(milliseconds: 200),
+  }) => const Stream.empty();
+  @override
   Stream<PlayerException> get errorStream => const Stream.empty();
   @override
   Future<void> dispose() => states.close();
@@ -303,6 +383,12 @@ class InterruptedDecoder implements AudioPlayer {
   Stream<int?> get currentIndexStream => const Stream.empty();
   @override
   Stream<Duration> get positionStream => const Stream.empty();
+  @override
+  Stream<Duration> createPositionStream({
+    int steps = 800,
+    Duration minPeriod = const Duration(milliseconds: 200),
+    Duration maxPeriod = const Duration(milliseconds: 200),
+  }) => const Stream.empty();
   @override
   Stream<PlayerException> get errorStream => const Stream.empty();
   @override

@@ -38,6 +38,30 @@ const otherBook = Book(
   editions: [otherEdition],
 );
 
+/// A one-file recording ten hours long.
+const longFile = SourceFile(
+  itemId: 'long',
+  displayName: 'Whole book',
+  mediaSourceId: 'ml',
+  revision: 'rl',
+  durationMs: 36000000,
+  container: 'wav',
+  sizeBytes: 42,
+);
+const longEdition = Edition(
+  id: 'long',
+  kind: EditionKind.audio,
+  label: 'Long recording',
+  files: [longFile],
+  memberIds: ['long:ml'],
+);
+const longBook = Book(
+  id: 'long',
+  title: 'Long book',
+  author: '',
+  editions: [longEdition],
+);
+
 void main() {
   testUpload('sync exchanges durable records while an audio seek stays held', (
     tester,
@@ -312,6 +336,10 @@ void main() {
     rig.gate!.complete();
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
+    // The save without an upload event waits on the phone for the next one.
+    expect(rig.sentPlace('recording'), 1500);
+    rig.sync.suspend();
+    await tester.pump(const Duration(seconds: 1));
     expect(rig.sentPlace('recording'), 2500);
     expect(await rig.records.pendingUploads(rig.account), isEmpty);
   });
@@ -333,23 +361,76 @@ void main() {
   );
 
   testUpload(
-    'background listening uploads at ten seconds of audio progress and stops when idle',
+    'background listening uploads after four minutes of listening and stops when idle',
     (tester, rig) async {
-      rig.engine.emit(0, 9000, playing: true);
-      await rig.player.flush();
+      await rig.openLong(tester);
+      final opened = rig.exchanges;
+      rig.listen(1000, seconds: 238);
       await tester.pump(const Duration(seconds: 1));
-      expect(rig.exchanges, 0);
-      rig.engine.emit(0, 10000, playing: true);
+      expect(rig.exchanges, opened);
+      rig.listen(239000, seconds: 1);
       await tester.pump(const Duration(seconds: 1));
-      expect(rig.sentPlace('recording'), 10000);
-      rig.engine.emit(0, 20000, playing: true);
-      await tester.pump(const Duration(seconds: 1));
-      expect(rig.sentPlace('recording'), 20000);
+      expect(rig.exchanges, opened + 1);
+      expect(rig.sentPlace('long'), 240000);
       await rig.player.pause();
       await tester.pump(const Duration(seconds: 1));
       final exchanges = rig.exchanges;
       await tester.pump(const Duration(minutes: 5));
       expect(rig.exchanges, exchanges);
+    },
+  );
+
+  // Jellyfin stops a playing session that checked in more than five minutes
+  // ago, so a move back in the book must not delay the next check-in.
+  testUpload('a seek back does not delay the next upload', (tester, rig) async {
+    await rig.openLong(tester);
+    final opened = rig.exchanges;
+    rig.listen(1000, seconds: 180);
+    await rig.player.seekEdition(1000);
+    rig.listen(1000, seconds: 58);
+    await tester.pump(const Duration(seconds: 1));
+    expect(rig.exchanges, opened);
+    rig.listen(59000, seconds: 1);
+    await tester.pump(const Duration(seconds: 1));
+    expect(rig.exchanges, opened + 1);
+    expect(rig.sentPlace('long'), 60000);
+  });
+
+  testUpload(
+    'at double speed four minutes of listening play eight of the book',
+    (tester, rig) async {
+      await rig.player.setSpeed(2);
+      await rig.openLong(tester);
+      final opened = rig.exchanges;
+      rig.listen(1000, seconds: 239, speed: 2);
+      await tester.pump(const Duration(seconds: 1));
+      expect(rig.exchanges, opened);
+      rig.listen(479000, seconds: 1, speed: 2);
+      await tester.pump(const Duration(seconds: 1));
+      expect(rig.exchanges, opened + 1);
+      expect(rig.sentPlace('long'), 481000);
+    },
+  );
+
+  testUpload(
+    'a place saved during a slow exchange waits for the next upload event',
+    (tester, rig) async {
+      await rig.openLong(tester);
+      rig.gate = Completer<void>();
+      final exchanges = rig.exchanges;
+      final syncing = rig.sync.synchronize();
+      await tester.pump();
+      expect(rig.exchanges, exchanges + 1);
+      rig.engine.emit(0, 31000, playing: true);
+      await tester.pump(const Duration(seconds: 2));
+      rig.gate!.complete();
+      await syncing;
+      await tester.pump(const Duration(minutes: 1));
+      expect(rig.exchanges, exchanges + 1);
+      await rig.player.pause();
+      await tester.pump(const Duration(seconds: 1));
+      expect(rig.exchanges, exchanges + 2);
+      expect(rig.sentPlace('long'), 31000);
     },
   );
 
@@ -489,7 +570,7 @@ class UploadRig {
   }) async {
     SharedPreferences.setMockInitialValues({});
     final rig = UploadRig(reports: reports);
-    await rig.player.bind(audio.account(), [audio.title, otherBook]);
+    await rig.player.bind(audio.account(), [audio.title, otherBook, longBook]);
     await rig.player.open(audio.title, audio.recording);
     rig.sync.bind(audio.account());
     await rig.sync.synchronize();
@@ -517,6 +598,24 @@ class UploadRig {
       );
     }
     return (replaced: 0);
+  }
+
+  /// Opens [longBook], which plays from 0, and reports its first second.
+  /// Opening uploads the place.
+  Future<void> openLong(WidgetTester tester) async {
+    downloads.files[longFile.key] = Uri.file('/long.wav');
+    await player.open(longBook, longEdition);
+    engine.emit(0, 1000, playing: true);
+    await player.flush();
+    await tester.pump(const Duration(seconds: 1));
+  }
+
+  /// Plays [seconds] of listening after [fromMs] of [longFile] at [speed],
+  /// with one decoder sample a second, as the native engine reports.
+  void listen(int fromMs, {required int seconds, double speed = 1}) {
+    for (var second = 1; second <= seconds; second++) {
+      engine.emit(0, fromMs + (second * 1000 * speed).round(), playing: true);
+    }
   }
 
   int? sentPlace(String edition) {

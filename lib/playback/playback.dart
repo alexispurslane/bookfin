@@ -438,7 +438,10 @@ class Playback extends ChangeNotifier {
   final _failedAccounts = <String>{};
   // Saving local changes or adopting a snapshot invalidates older reads.
   int _recordRevision = 0;
-  String? _recordedDecoderAnchor;
+  // The decoder place of the last saved resume, as its anchor text and as a
+  // place, or null when the next save must write a resume. A playing book
+  // saves again when [_saveDue] says so.
+  ({String anchor, AudioPosition place})? _recorded;
   AudioReplacement? _replacementStart;
   ListeningChoice? _playChoice;
   Map<String, dynamic>? _choiceToRestore;
@@ -1346,7 +1349,7 @@ class Playback extends ChangeNotifier {
     _book = null;
     _edition = null;
     _position = null;
-    _recordedDecoderAnchor = null;
+    _recorded = null;
     _playChoice = null;
     _choiceToRestore = null;
     _lastUploadPosition = null;
@@ -1755,9 +1758,7 @@ class Playback extends ChangeNotifier {
     // where it opens then (boo-jxf9). The sync choice stays open.
     final atOwnPlace =
         restoringChoice ||
-        target == null &&
-            replacement == null &&
-            _readPosition(edition) == null;
+        target == null && replacement == null && _readPosition(edition) == null;
     final opening = await Future.wait<Object?>([
       _lendAudioFiles(edition),
       if (atOwnPlace) origin ?? Future<PlaceOrigin?>.value(),
@@ -1876,7 +1877,7 @@ class Playback extends ChangeNotifier {
       if (restoringChoice) {
         // Reopening an unresolved question is not a choice of resume. The
         // journal's last local action supplies this phone's decoder place.
-        _recordedDecoderAnchor = _decoderAnchor;
+        _recorded = (anchor: _decoderAnchor!, place: _position!);
         _reconcileListeningChoice(currentResume, saved: savedChoice);
       }
       _replacementStart = null;
@@ -1948,6 +1949,7 @@ class Playback extends ChangeNotifier {
         _position!,
       );
     }
+    final checkIn = _listen(previous, wasPlaying);
     reports?.observe(
       _session!,
       file,
@@ -1955,19 +1957,15 @@ class Playback extends ChangeNotifier {
       playing: _playing,
       speed: _speed,
       completed: sample.completed,
+      checkIn: checkIn,
     );
-    if (previous?.sourceKey != file.key ||
-        previous!.milliseconds ~/ 1000 != milliseconds ~/ 1000 ||
-        wasPlaying != _playing) {
-      _save();
-    }
+    final saveDue = _saveDue(file, milliseconds) || wasPlaying != _playing;
     final lastUpload = _lastUploadPosition;
     if (wasPlaying && !_playing ||
         _playing &&
             (lastUpload == null ||
                 lastUpload.sourceKey != file.key ||
-                (milliseconds - lastUpload.milliseconds).abs() >=
-                    LiveReports.progressIntervalMs)) {
+                checkIn)) {
       _requestUpload();
     }
     if (sample.completed && _active) {
@@ -1991,6 +1989,78 @@ class Playback extends ChangeNotifier {
     } else {
       _notify();
     }
+    // NOTE: The save comes after the publish, as the seek's own save did
+    // before boo-d3h5. A seek publishes its undo offer here before its
+    // action joins the pending writes, so the offer appears once instead of
+    // as unsaved and then saved.
+    if (saveDue) _save();
+  }
+
+  /// The listening time between two check-ins with Jellyfin while audio
+  /// plays: a progress report ([LiveReports]) and a record upload together,
+  /// so that both share one radio wakeup (boo-c5v9). Jellyfin stops a
+  /// playing session that sent nothing for more than five minutes
+  /// (SessionManager.CheckForIdlePlayback), so this stays below that.
+  /// Listening time is the time that audio plays: a seek adds none, and a
+  /// faster speed plays more of the book in the same time.
+  static const checkInIntervalMs = 240000;
+
+  /// The longest step between two decoder samples, in listening time, that
+  /// counts as listening. The engine samples about once a second, so a
+  /// longer step is a seek or a jump.
+  static const _listeningStepMs = 5000;
+
+  /// The listening time since the last check-in, in milliseconds.
+  double _listenedMs = 0;
+
+  /// Adds the listening between the samples at [previous] and the current
+  /// [_position] to the listening clock. Returns whether a check-in is due,
+  /// and then restarts the clock. A pause, a resume and a file change also
+  /// restart it, because the progress report already tells Jellyfin.
+  bool _listen(AudioPosition? previous, bool wasPlaying) {
+    final position = _position!;
+    final sameFile =
+        previous != null &&
+        previous.editionId == position.editionId &&
+        previous.sourceKey == position.sourceKey;
+    if (wasPlaying && _playing && sameFile) {
+      final step = (position.milliseconds - previous.milliseconds) / _speed;
+      if (step > 0 && step <= _listeningStepMs) _listenedMs += step;
+    }
+    final checkIn = _playing && _listenedMs >= checkInIntervalMs;
+    if (checkIn || wasPlaying != _playing || !sameFile) _listenedMs = 0;
+    return checkIn;
+  }
+
+  /// The most book time that playing audio goes without a save of its
+  /// place, so the most listening that a kill of the app can lose. A save
+  /// is a durable write and a sync action, so playback does not save every
+  /// second (boo-d3h5). Pause, seek, a chapter or file change, a book change
+  /// and the app going to the background save at once.
+  static const saveIntervalMs = 30000;
+
+  /// Whether the decoder place [milliseconds] into [file] needs a save:
+  /// it is in another file or chapter than the last saved place, or
+  /// [saveIntervalMs] away from it.
+  bool _saveDue(SourceFile file, int milliseconds) {
+    final saved = _recorded?.place;
+    return saved == null ||
+        saved.editionId != _edition!.id ||
+        saved.sourceKey != file.key ||
+        (milliseconds - saved.milliseconds).abs() >= saveIntervalMs ||
+        _chapterStart(file, saved.milliseconds) !=
+            _chapterStart(file, milliseconds);
+  }
+
+  /// The start of the chapter of [file] that holds [milliseconds].
+  static int _chapterStart(SourceFile file, int milliseconds) {
+    var start = 0;
+    for (final chapter in file.chapters) {
+      if (chapter.startMs <= milliseconds && chapter.startMs > start) {
+        start = chapter.startMs;
+      }
+    }
+    return start;
   }
 
   AudioPosition _positionForSample(AudioSample sample) {
@@ -2057,7 +2127,7 @@ class Playback extends ChangeNotifier {
     }
     if (external && _playChoice != null) {
       _playChoice!._requested = true;
-      _recordedDecoderAnchor = null;
+      _recorded = null;
       _preserveListeningChoice();
       _save();
       await _writes.idle;
@@ -2113,7 +2183,7 @@ class Playback extends ChangeNotifier {
     _playChoice = null;
     // Choosing the unchanged phone place must replace the adopted remote
     // resume too; a decoder-position comparison alone would skip this save.
-    _recordedDecoderAnchor = null;
+    _recorded = null;
     _save();
     await _writes.idle;
     if (generation != _generation) return;
@@ -2456,7 +2526,10 @@ class Playback extends ChangeNotifier {
       counterpart: counterpart,
     );
     _accept(confirmed);
-    _save();
+    // _accept saves a seek that moved far enough. Save a shorter one here.
+    if (_decoderAnchor != _recorded?.anchor || _changedHistory.isNotEmpty) {
+      _save();
+    }
     await _writes.idle;
     _notify();
     return generation == _generation;
@@ -2523,8 +2596,8 @@ class Playback extends ChangeNotifier {
   }
 
   // NOTE: This encode stays on the UI isolate. It encodes a few short
-  // strings once per save, about once a second, which costs far less than
-  // the fixed cost of a hop to another isolate.
+  // strings once per save and once per flush, which costs far less than the
+  // fixed cost of a hop to another isolate.
   String? get _decoderAnchor => _position == null || _edition == null
       ? null
       : jsonEncode([editionSources(_edition!), encodePosition(_position!)]);
@@ -2539,9 +2612,7 @@ class Playback extends ChangeNotifier {
     final resumes = <String, List<Map<String, dynamic>>>{};
     final position = _position;
     final decoderAnchor = _decoderAnchor;
-    if (saveResume &&
-        position != null &&
-        decoderAnchor != _recordedDecoderAnchor) {
+    if (saveResume && position != null && decoderAnchor != _recorded?.anchor) {
       _preserveListeningChoice();
       final records = _resumes.putIfAbsent(position.editionId, () => []);
       // A legacy file-relative position can be read but cannot establish
@@ -2567,7 +2638,7 @@ class Playback extends ChangeNotifier {
       resumes[position.editionId] = [
         for (final value in records) Map<String, dynamic>.from(value),
       ];
-      _recordedDecoderAnchor = decoderAnchor;
+      _recorded = (anchor: decoderAnchor!, place: position);
     }
     final changes = ListeningChanges(
       {
@@ -2632,7 +2703,7 @@ class Playback extends ChangeNotifier {
     // _position changes only when the decoder confirms it. During binding,
     // _save guards unrestored records; bind already queued the old account's
     // changes before clearing its selection.
-    if (_decoderAnchor != _recordedDecoderAnchor) _save();
+    if (_decoderAnchor != _recorded?.anchor) _save();
     await _writes.idle;
     // An account change keeps pending records under their original account.
     // They need a retry even after that account was unbound.

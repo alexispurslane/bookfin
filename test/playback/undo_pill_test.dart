@@ -191,8 +191,12 @@ void main() {
       late Completer<void> gate;
       await tester.runAsync(() async {
         gate = store.gate = Completer<void>();
-        // The tick crosses a whole second, so Playback saves the place.
-        engine.emit(engine.index, engine.milliseconds + 1000, playing: true);
+        // The tick moves a whole save interval, so Playback saves the place.
+        engine.emit(
+          engine.index,
+          engine.milliseconds + Playback.saveIntervalMs,
+          playing: true,
+        );
         await Future<void>.delayed(Duration.zero);
       });
       await tester.pump();

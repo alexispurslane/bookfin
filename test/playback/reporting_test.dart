@@ -59,6 +59,42 @@ void main() {
     HttpOverrides.global = null;
   });
 
+  // Playback decides when a playing session checks in (its listening
+  // clock), so the reporter sends progress only when asked, or at once for
+  // a pause or a new speed (boo-c5v9).
+  List<String> paths() => [
+    for (final request in requests) (request['path'] as String).split('/').last,
+  ];
+
+  test(
+    'a check-in reaches Jellyfin as progress, and other samples do not',
+    () async {
+      reports.observe(session, first, 0, playing: true, speed: 1);
+      reports.observe(session, first, 239000, playing: true, speed: 1);
+      await reports.idle;
+      expect(paths(), ['Playing']);
+      reports.observe(
+        session,
+        first,
+        240000,
+        playing: true,
+        speed: 1,
+        checkIn: true,
+      );
+      await reports.idle;
+      expect(paths(), ['Playing', 'Progress']);
+      expect(requests.last['body']['PositionTicks'], 2400000000);
+    },
+  );
+
+  test('a pause reaches Jellyfin at once', () async {
+    reports.observe(session, first, 0, playing: true, speed: 1);
+    reports.observe(session, first, 5000, playing: false, speed: 1);
+    await reports.idle;
+    expect(paths(), ['Playing', 'Progress']);
+    expect(requests.last['body']['IsPaused'], isTrue);
+  });
+
   test(
     'credential rejection stops live reports while local playback can continue',
     () async {
@@ -92,7 +128,14 @@ void main() {
       await reports.idle;
       session.rejectCredential();
       final before = requests.length;
-      reports.observe(replacement, first, 15000, playing: true, speed: 1);
+      reports.observe(
+        replacement,
+        first,
+        15000,
+        playing: true,
+        speed: 1,
+        checkIn: true,
+      );
       await reports.idle;
       expect(requests, hasLength(before + 1));
       expect(requests.last['body']['PositionTicks'], 150000000);
@@ -108,8 +151,16 @@ void main() {
         started = Completer<void>();
         reports.observe(session, first, 0, playing: true, speed: 1);
         await started!.future;
-        reports.observe(session, first, 10000, playing: true, speed: 1);
-        reports.observe(session, first, 20000, playing: true, speed: 1);
+        for (final at in [10000, 20000]) {
+          reports.observe(
+            session,
+            first,
+            at,
+            playing: true,
+            speed: 1,
+            checkIn: true,
+          );
+        }
         if (retire) {
           reports.stop();
         } else {
@@ -133,7 +184,14 @@ void main() {
       started = Completer<void>();
       reports.observe(session, first, 0, playing: true, speed: 1);
       await started!.future;
-      reports.observe(session, first, 10000, playing: true, speed: 1);
+      reports.observe(
+        session,
+        first,
+        10000,
+        playing: true,
+        speed: 1,
+        checkIn: true,
+      );
       final other = JellyfinSession(
         scope: AccountScope(
           server: session.scope.server,
@@ -165,7 +223,14 @@ void main() {
     () async {
       reports.observe(session, first, 41000, playing: true, speed: 1.5);
       await reports.idle;
-      reports.observe(session, first, 52000, playing: true, speed: 1.5);
+      reports.observe(
+        session,
+        first,
+        52000,
+        playing: true,
+        speed: 1.5,
+        checkIn: true,
+      );
       await reports.idle;
       reports.observe(session, second, 3000, playing: true, speed: 1.5);
       await reports.idle;

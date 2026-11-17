@@ -116,7 +116,7 @@ void main() {
         final refreshing = player.refreshPersonalRecords();
         await held.readReady!.future;
         held.holdWrite();
-        engine.emit(0, 1900);
+        engine.emit(0, 31900);
         await held.writeReady!.future;
         held.readRelease!.complete();
         await refreshing;

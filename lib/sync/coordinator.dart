@@ -94,7 +94,8 @@ typedef _Result = ({String? message});
 /// One sync or choice runs at a time. A background sync that comes due while
 /// another runs is skipped. Upload events wait for that sync and check the
 /// durable pending actions again, so a save after its snapshot is not lost.
-/// An action of the user waits for the running one and then runs.
+/// A save without an upload event stays pending on the phone until the next
+/// event or sync. An action of the user waits for the running one and then runs.
 ///
 /// Invariants, which [checkInvariants] proves:
 /// - A signed-out coordinator is idle and holds no message, no outcome and
@@ -496,13 +497,11 @@ class RecordSync {
       // Local choices and restored conflicts remain usable without claiming
       // that the server accepted anything.
       if (report == null && exchangeFailure == null) return null;
-      // The transport sent a snapshot. Actions saved during the exchange
-      // need a later pass; a failed exchange never schedules this retry.
-      if (report != null) {
-        final pending = await records.hasPendingUploads(session.scope.key);
-        if (!_current(generation)) return null;
-        if (pending) _requestUpload(session.scope.key);
-      }
+      // NOTE: Actions saved during the exchange wait for the next upload
+      // event or sync. An event during the exchange already queues one more
+      // pass (_uploadAgain). A pass for every save made during an exchange
+      // started the next exchange at once while audio played, without end
+      // on a slow network (boo-3kdg).
       // Keep an exchange failure even if refresh also fails. A completed
       // exchange can instead report refresh failure or retained unreadability.
       return _ended(
